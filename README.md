@@ -71,6 +71,22 @@ flowchart TB
 - 知识库管理：文档上传、切片预览、检索测试、重建索引
 - 岗位模板、用户与面试记录管理
 
+## 界面预览
+
+> 以下截图来自本地实际运行（PostgreSQL 本地库 524 道题库已向量化），非设计稿。
+
+| 用户端 · 登录 | 用户端 · 面试记录 |
+|---|---|
+| ![登录页](./docs/screenshots/01-login.png) | ![面试记录](./docs/screenshots/02-interview-list.png) |
+
+| 用户端 · 面试评估报告 | 管理端 · 数据概览 |
+|---|---|
+| ![评估报告](./docs/screenshots/03-report.png) | ![数据概览](./docs/screenshots/07-admin-dashboard.png) |
+
+| 管理端 · 题库管理（524 题 / 524 已向量化） | 管理端 · 登录 |
+|---|---|
+| ![题库管理](./docs/screenshots/08-question-bank.png) | ![管理端登录](./docs/screenshots/06-admin-login.png) |
+
 ## 技术栈
 
 | 层 | 选型 |
