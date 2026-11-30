@@ -1,7 +1,62 @@
 # AI 模拟面试与岗位匹配平台
 
-面向求职者的 AI 模拟面试系统。上传简历后自动解析并匹配岗位，再按岗位考点从题库/知识库中检索出题，
-逐题流式提问与评分，最后生成面试报告。
+![Python](https://img.shields.io/badge/Python-3.11%2B-blue?logo=python)
+![FastAPI](https://img.shields.io/badge/FastAPI-SQLAlchemy%202.x-009485?logo=fastapi)
+![LangChain](https://img.shields.io/badge/LangChain-Agent%20%2B%20RAG-green)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector-336791?logo=postgresql)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker)
+
+> 一个可本地部署的 AI 模拟面试系统，覆盖「简历解析 → 岗位匹配 → RAG 出题 → 流式面试 → 自动评分 → 报告生成」完整链路，含用户端与管理端两套独立 SPA。
+
+**核心工程亮点**
+
+- **LangChain Agent 工具链**：5 个 `@tool` 覆盖简历解析、岗位匹配、RAG 出题、评分与报告生成，端到端 32.2s，5/5 工具调用通过；`/match` 走 4 工具 25.4s。
+- **RAG 召回从 0 救到可用**：默认 0.7 阈值下相似度仅 0.44~0.53、召回为 0；按真实分布校准到 0.45，召回 4 题并挡掉 0.4462 的无关题；两轮切分把硬切率 39% → 9% → 0。
+- **Celery「次任务必崩」根因修复**：`asyncio.run` 每次新建 loop，asyncpg 连接池跨 loop 复用已关闭连接；改独立 engine + 用后 `dispose()`，修后连续 3 次联调全绿，84 题导入 6s、96/96 带向量。
+- **接口性能调优**：自写压测定位连接池默认 15 条 + SQL 日志全开；池调 20+10 后题库列表 QPS 60.7→72.7、P50 793→576ms，面试列表并发 10 下 QPS 147.2→212.6（+44%）。
+
+## 系统架构
+
+```mermaid
+flowchart TB
+    subgraph FE[前端层]
+        U[用户端 SPA<br/>Vue3 + Vite]
+        A[管理端 SPA<br/>Vue3 + Vite]
+    end
+
+    subgraph API[FastAPI 路由层]
+        C[client/v1<br/>简历 · 岗位Agent · 面试 · 候补]
+        B[backoffice/v1<br/>题库 · 知识库 · 面试记录 · 用户]
+    end
+
+    subgraph SVC[业务逻辑层 services]
+        AG[position_agent<br/>LangChain Agent + @tool]
+        RAG[ai_service<br/>RAG 检索出题 · 流式评分]
+        EMB[common/embedding<br/>DashScope 1024 维]
+        TXT[common/question_parser<br/>text_clean]
+    end
+
+    subgraph DATA[数据层]
+        PG[(PostgreSQL 16<br/>+ pgvector)]
+        RD[(Redis 7<br/>缓存 / 队列)]
+        CW[Celery Worker<br/>+ Flower 监控]
+    end
+
+    EXT[DeepSeek LLM]
+
+    U --> C
+    A --> B
+    C --> AG
+    C --> RAG
+    B --> RAG
+    AG --> RAG
+    RAG --> EMB
+    RAG --> TXT
+    RAG --> PG
+    RAG --> EXT
+    C --> RD
+    CW --> PG
+```
 
 ## 功能
 
@@ -113,25 +168,62 @@ admin/              # 管理后台 SPA
 scripts/            # 本地一键启动脚本
 ```
 
-## 几个实现上的取舍
+## 几个关键问题的解决
 
-**RAG 相似度阈值按实际分布校准，而不是沿用默认值。**
-常见的默认阈值是 0.7，但实测本题库的命中相似度只有 0.44~0.53，用 0.7 会导致召回为 0。
-按实际分布校准后既能召回到相关题，又能挡掉无关题。阈值可通过
-`QUESTION_BANK_MIN_SCORE` 配置。
+### 1. RAG 相似度阈值校准
 
-**知识切分按「题」的边界切，而不是固定长度切。**
-固定 `chunk_size` 会把完整题目从中间劈开，检索回来的是半道题。
-改为整题保留、超长题再按句二次切分，保证每个切片是一道完整的题。
+- **现象**：用默认阈值 0.7 时召回为 0，出题链路拿不到任何题目。
+- **根因**：实测本题库命中相似度集中在 0.44~0.53，默认阈值高于全部真实命中值。
+- **方案**：按真实分布把阈值校准到 0.45，可通过 `QUESTION_BANK_MIN_SCORE` 配置。
+- **结果**：成功召回 4 题，并精确挡掉相似度 0.4462 的无关题。
 
-**Agent 工具内部自管 DB Session。**
-LangChain 的 `@tool` 无法接入 FastAPI 的 `Depends` 依赖注入，所以工具内部自己管理
-Session 生命周期，而不是把请求级的 Session 透传进去。
+### 2. 知识按「题」边界切分
 
-**Celery 任务用独立的 engine，用完即 `dispose()`。**
-worker 是长驻进程、每个任务用 `asyncio.run` 新建事件循环，而连接池会跨事件循环复用
-绑定在已关闭 loop 上的 asyncpg 连接，表现为「第一个任务正常、第二个任务必崩」。
-改用独立 engine 并在用后清池解决。
+- **现象**：固定 `chunk_size` 切分后，检索回来的是半道题。
+- **根因**：定长切分不尊重题目语义边界，会把完整题目从中间劈开。
+- **方案**：整题保留，仅对超长题按句二次切分。
+- **结果**：硬切率 39% → 9% → 0，每个切片都是完整题目。
+
+### 3. Agent 工具的 DB Session 管理
+
+- **现象**：`@tool` 里拿不到请求级的 DB Session。
+- **根因**：LangChain 的 `@tool` 无法接入 FastAPI 的 `Depends` 依赖注入。
+- **方案**：工具内部自管 Session 生命周期，不依赖请求级透传。
+- **结果**：5/5 工具连续调用通过，端到端 32.2s。
+
+### 4. Celery「次任务必崩」
+
+- **现象**：第一个任务正常，第二个任务必崩。
+- **根因**：worker 长驻，每个任务用 `asyncio.run` 新建事件循环，asyncpg 连接池跨 loop 复用已关闭连接。
+- **方案**：任务内用独立 engine，用完即 `dispose()` 清池。
+- **结果**：连续 3 次联调全绿，84 题导入 6s、96/96 完成向量化。
+
+## 评测与结果
+
+压测脚本见 [`load_test.py`](./load_test.py)，用 `httpx + asyncio` 自写，压的是**只查库、不调 LLM** 的读接口（调 LLM 的接口测的是 DeepSeek 的 QPS，不是本系统的 QPS），并按 HTTP 状态码分类错误。
+
+| 接口 | 场景 | 优化前 | 优化后 | 提升 |
+|---|---|---|---|---|
+| 题库列表（分页 + count） | 并发 50 | QPS 60.7 / P50 793ms | QPS 72.7 / P50 576ms | QPS +20% / P50 −27% |
+| 面试列表（用户 + 面试聚合） | 并发 10 | QPS 147.2 | QPS 212.6 | +44% |
+
+> 优化手段：定位连接池默认 15 条 + SQL 日志全开两个瓶颈，将连接池调整为 20 + 10 并收敛日志输出。
+
+RAG 与链路评测：
+
+| 评测项 | 结果 |
+|---|---|
+| Agent 工具调用 | 5/5 工具通过，`/match` 4 工具 25.4s，端到端 32.2s |
+| RAG 阈值校准 | 0 召回 → 4 题召回，挡掉 0.4462 无关题 |
+| 切分硬切率 | 39% → 9% → 0 |
+| 题库导入 | 84 题 6s，96/96 带向量 |
+
+复现压测：
+
+```bash
+# 后端已在 8000 端口跑起来且库里有数据
+python load_test.py
+```
 
 ## 说明
 
